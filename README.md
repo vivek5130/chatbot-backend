@@ -44,14 +44,6 @@ uv run python -m app.evals.run
 
 For the screen recording, open the Evaluations tab and click **Simulate 21-day failure** after a passing ten-case run. The UI clones that run, changes only the bereavement answer to 21 days for scoring, and shows 9/10 with the failure reason. It makes no new model call and does not change Chat behavior.
 
-The CLI fixture is also available to repeat the full live set with one injected bad answer:
-
-```powershell
-uv run python -m app.evals.run --seed-known-failure
-```
-
-That command exercises live retrieval and generation, then applies a named deterministic failure fixture to case 2. A provider/API failure in another case is also reported as a failure. Reports are written to `eval_reports/`.
-
 Verified assignment runs:
 
 - Live Gemini run: **10/10** — [report](eval_reports/c77b11a8-c131-47b2-87f9-32bab46be8d0.md)
