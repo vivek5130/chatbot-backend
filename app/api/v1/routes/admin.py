@@ -352,6 +352,27 @@ async def evaluation_history(limit: int = 20, session: AsyncSession = Depends(ge
     return output
 
 
+class DocumentActivity(BaseModel):
+    active: bool
+
+
+@router.put("/documents/{document_id}/activity")
+async def set_document_activity(document_id: UUID, payload: DocumentActivity,
+                                session: AsyncSession = Depends(get_session)) -> dict:
+    """Change eligibility for retrieval while retaining the indexed chunks."""
+    status = "published" if payload.active else "inactive"
+    result = await session.execute(
+        update(Document)
+        .where(Document.id == document_id, Document.tenant_key == "assessment")
+        .values(status=status)
+        .returning(Document.status)
+    )
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    await session.commit()
+    return {"status": status}
+
+
 class DocumentUpdate(BaseModel):
     """Replacement document text saved as a newly indexed version."""
     content: str = Field(min_length=1, max_length=2_000_000)
