@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 from pathlib import Path
 
 from sqlalchemy import select, update
@@ -12,8 +13,10 @@ from app.db.models import Document, DocumentChunk, DocumentVersion
 from app.db.session import session_factory
 from app.providers.gemini import GeminiModels
 from app.services.chunking import chunker_metadata, split_document
+from app.services.document_security import document_security_config, inspect_document_text
 
 POLICY_DIRECTORY = Path(__file__).parents[1] / "data" / "policies"
+logger = logging.getLogger(__name__)
 
 
 def document_title(markdown: str, fallback: str) -> str:
@@ -39,6 +42,7 @@ async def ingest() -> None:
                 **chunker_metadata(settings),
                 "embedding_model": settings.embedding_model,
                 "embedding_dimensions": settings.embedding_dimensions,
+                "document_security": document_security_config(settings),
             }
             index_fingerprint = hashlib.sha256(
                 (content_hash + json.dumps(index_config, sort_keys=True)).encode("utf-8")
@@ -83,13 +87,20 @@ async def ingest() -> None:
                 status="published",
                 source_text=source_text,
                 content_hash=content_hash,
+                security_findings=[],
             )
             session.add(version)
             await session.flush()
 
             source_metadata = {"document_slug": slug, "document_title": document.title}
-            chunks = split_document(
+            indexed_text, findings = inspect_document_text(
                 source_text,
+                settings.document_injection_regexes,
+                enabled=settings.document_injection_scan_enabled,
+            )
+            version.security_findings = findings
+            chunks = split_document(
+                indexed_text,
                 metadata=source_metadata,
                 settings=settings,
                 embeddings=models.document_embeddings,
@@ -114,6 +125,11 @@ async def ingest() -> None:
                 )
             await session.commit()
             print(f"indexed {slug}: {len(chunks)} chunks")
+            if findings:
+                logger.warning(
+                    "document_security_findings",
+                    extra={"document_id": str(document.id), "finding_codes": [item["code"] for item in findings]},
+                )
 
 
 if __name__ == "__main__":

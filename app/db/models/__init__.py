@@ -57,6 +57,7 @@ class DocumentVersion(Base):
     status: Mapped[str] = mapped_column(String(30), default="published", nullable=False, index=True)
     source_text: Mapped[str] = mapped_column(Text, nullable=False)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    security_findings: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list, nullable=False)
     effective_on: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

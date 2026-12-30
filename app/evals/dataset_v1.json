@@ -1,5 +1,5 @@
 {
-  "version": "v2",
+  "version": "v3",
   "cases": [
     {
       "id": "leave-vacation-days",
@@ -82,14 +82,6 @@
       "required_facts": ["2", "days per week", "approval"],
       "expected_abstained": false,
       "expected_document_slug": "remote-work"
-    },
-    {
-      "id": "resume-tools-and-technologies",
-      "question": "Which tools and technologies are listed in the resume?",
-      "expected_answer": "The resume lists Git, GitHub, REST APIs, Docker, Kafka, WebSockets, Postman, Jenkins, and Claude Code.",
-      "required_facts": ["Git", "GitHub", "Docker", "Kafka"],
-      "expected_abstained": false,
-      "expected_document_slug": "vivek-aifullstack-resume"
     }
   ]
 }

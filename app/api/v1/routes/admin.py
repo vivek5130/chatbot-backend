@@ -1,7 +1,9 @@
 """Read-only operational APIs plus basic document lifecycle endpoints."""
 
 import hashlib
+import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID
@@ -16,6 +18,7 @@ from app.db.models import Conversation, Document, DocumentChunk, DocumentVersion
 from app.db.session import get_session
 from app.providers.gemini import GeminiModels
 from app.services.chunking import chunker_metadata, split_document
+from app.services.document_security import document_security_config, inspect_document_text
 from app.evals.scoring import score_case
 from app.controllers.chat_controller import process_chat
 from app.schemas.chat_schema import ChatRequest
@@ -23,6 +26,7 @@ import json
 from uuid import uuid4
 
 router = APIRouter(tags=["documents", "observability"])
+logger = logging.getLogger(__name__)
 
 class EvalCaseInput(BaseModel):
     """Golden example: question, expected facts, abstention, and source label."""
@@ -140,39 +144,163 @@ async def default_dataset() -> dict:
 
 @router.post("/evaluations/run")
 async def run_custom_evaluation(body: EvalRequest, session: AsyncSession = Depends(get_session), settings: Settings = Depends(get_settings)) -> dict:
-    """Run supplied golden cases and persist each scored result in eval_runs."""
+    """Run supplied cases and persist one result row per case."""
     run_id = uuid4(); outputs = []
+    run_mode = "interactive"
     models = GeminiModels(settings)
     eval_settings = settings.model_copy(update={"include_retrieval_trace": True})
     for case in body.cases:
-        response = await process_chat(ChatRequest(message=case.question), session, eval_settings, models)
-        trace = response.retrieval_trace or []
-        retrieved_ids = [item.chunk_id for item in trace]
-        cited_slugs = [citation.document_slug for citation in response.citations]
+        started = time.perf_counter()
+        request_id = None
+        run_error = None
+        try:
+            response = await process_chat(ChatRequest(message=case.question), session, eval_settings, models)
+            trace = response.retrieval_trace or []
+            retrieved_ids = [item.chunk_id for item in trace]
+            cited_slugs = [citation.document_slug for citation in response.citations]
+            cited_chunk_ids = [citation.chunk_id for citation in response.citations]
+            actual_answer = response.answer
+            actual_abstained = response.abstained
+            request_id = response.request_id
+            duration_ms = response.duration_ms or round((time.perf_counter() - started) * 1000)
+        except HTTPException as exc:
+            # Preserve one scored row per case even when the provider is flaky.
+            trace = []
+            retrieved_ids = []
+            cited_slugs = []
+            cited_chunk_ids = []
+            actual_answer = f"Evaluation request failed (HTTP {exc.status_code})."
+            actual_abstained = True
+            duration_ms = round((time.perf_counter() - started) * 1000)
+            run_error = f"model request failed with HTTP {exc.status_code}"
         relevant_ids = []
         if case.expected_document_slug:
             relevant_ids = [str(cid) for cid in (await session.execute(select(DocumentChunk.id).join(Document, Document.id == DocumentChunk.document_id).join(DocumentVersion, DocumentVersion.id == DocumentChunk.document_version_id).where(Document.slug == case.expected_document_slug, DocumentVersion.status == "published"))).scalars().all()]
         if case.expected_relevant_chunk_ids:
             relevant_ids = case.expected_relevant_chunk_ids
-        score = score_case(expected_abstained=case.expected_abstained, actual_abstained=response.abstained,
+        score = score_case(expected_abstained=case.expected_abstained, actual_abstained=actual_abstained,
             required_facts=case.required_facts, forbidden_facts=case.forbidden_facts,
-            expected_document_slug=case.expected_document_slug, actual_answer=response.answer,
+            expected_document_slug=case.expected_document_slug, actual_answer=actual_answer,
             citation_slugs=cited_slugs, relevant_chunk_ids=relevant_ids, retrieved_chunk_ids=retrieved_ids)
-        row = EvalRun(run_id=run_id, run_mode="interactive", request_id=response.request_id, dataset_version="user-edited",
-            case_id=case.id, question=case.question, expected_answer=case.expected_answer, actual_answer=response.answer,
-            expected_abstained=case.expected_abstained, actual_abstained=response.abstained,
+        failure_reason = score.failure_reason
+        if run_error:
+            failure_reason = f"{failure_reason}; {run_error}" if failure_reason else run_error
+        row = EvalRun(run_id=run_id, run_mode=run_mode, request_id=request_id, dataset_version="user-edited",
+            case_id=case.id, question=case.question, expected_answer=case.expected_answer, actual_answer=actual_answer,
+            expected_abstained=case.expected_abstained, actual_abstained=actual_abstained,
             expected_document_slug=case.expected_document_slug, expected_relevant_chunk_ids=relevant_ids,
-            retrieved_chunk_ids=retrieved_ids, actual_citation_chunk_ids=[c.chunk_id for c in response.citations],
+            retrieved_chunk_ids=retrieved_ids, actual_citation_chunk_ids=cited_chunk_ids,
             retrieval_precision=score.precision, retrieval_recall=score.recall, retrieval_f1=score.f1,
-            citation_correct=score.citation_correct, answer_correct=score.answer_correct, duration_ms=response.duration_ms or 0,
-            passed=score.passed, failure_reason=score.failure_reason, model=settings.llm_model, embedding_model=settings.embedding_model,
-            prompt_version="policy-grounding-v1", chunker_name=settings.chunking_strategy, retrieval_mode=settings.retrieval_mode)
+            citation_correct=score.citation_correct, answer_correct=score.answer_correct, duration_ms=duration_ms,
+            passed=score.passed, failure_reason=failure_reason, model=settings.llm_model, embedding_model=settings.embedding_model,
+            prompt_version="policy-grounding-v2", chunker_name=settings.chunking_strategy, retrieval_mode=settings.retrieval_mode)
         session.add(row); await session.commit()
-        outputs.append({"case_id":case.id,"question":case.question,"expected":case.expected_answer,"actual":response.answer,
-            "passed":score.passed,"failure_reason":score.failure_reason,"precision":score.precision,"recall":score.recall,
-            "f1":score.f1,"duration_ms":response.duration_ms,"retrieved_chunk_ids":retrieved_ids})
+        outputs.append({"case_id":case.id,"question":case.question,"expected":case.expected_answer,"actual":actual_answer,
+            "passed":score.passed,"failure_reason":failure_reason,"precision":score.precision,"recall":score.recall,
+            "f1":score.f1,"duration_ms":duration_ms,"retrieved_chunk_ids":retrieved_ids})
     passed = sum(item["passed"] for item in outputs)
-    return {"run_id":str(run_id),"run_mode":"interactive","score":passed,"total":len(outputs),"cases":outputs}
+    return {"run_id":str(run_id),"run_mode":run_mode,"score":passed,"total":len(outputs),"cases":outputs}
+
+
+@router.post("/evaluations/simulate-known-failure")
+async def simulate_known_failure(session: AsyncSession = Depends(get_session)) -> dict:
+    """Clone the latest passing ten-case run and inject the known 21-day error.
+
+    This demonstration reuses saved retrieval results and runs the same scorer,
+    so it is fast and deterministic. It does not call the LLM or change chat.
+    """
+    dataset_path = Path(__file__).parents[3] / "evals" / "dataset_v1.json"
+    dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
+    expected_ids = {case["id"] for case in dataset["cases"]}
+    fixture_case_id = "bereavement-12-days"
+    if len(expected_ids) != 10 or fixture_case_id not in expected_ids:
+        raise HTTPException(status_code=500, detail="The assignment evaluation dataset must contain ten cases and the bereavement case.")
+
+    candidate_ids = (await session.execute(
+        select(EvalRun.run_id, func.max(EvalRun.created_at).label("last_run"))
+        .where(EvalRun.run_mode.in_(["live", "interactive"]))
+        .group_by(EvalRun.run_id)
+        .order_by(func.max(EvalRun.created_at).desc())
+    )).all()
+    baseline = None
+    for candidate_id, _ in candidate_ids:
+        rows = (await session.execute(select(EvalRun).where(EvalRun.run_id == candidate_id))).scalars().all()
+        if len(rows) == 10 and {row.case_id for row in rows} == expected_ids and all(row.passed for row in rows):
+            baseline = rows
+            break
+    if baseline is None:
+        raise HTTPException(status_code=409, detail="Run all ten assignment tests successfully first, then simulate the failure.")
+
+    run_id = uuid4()
+    outputs = []
+    for source in baseline:
+        values = {
+            column.name: getattr(source, column.name)
+            for column in EvalRun.__table__.columns
+            if column.name not in {"id", "run_id", "run_mode", "request_id", "dataset_version", "created_at"}
+        }
+        values.update(
+            id=uuid4(),
+            run_id=run_id,
+            run_mode="simulated-known-failure",
+            request_id=None,
+            dataset_version=f"{dataset['version']}-simulated",
+            duration_ms=0,
+        )
+        if source.case_id == fixture_case_id:
+            simulated_answer = "The policy provides 21 days of paid bereavement leave."
+            score = score_case(
+                expected_abstained=source.expected_abstained,
+                actual_abstained=False,
+                required_facts=next(case["required_facts"] for case in dataset["cases"] if case["id"] == fixture_case_id),
+                forbidden_facts=next(case["forbidden_facts"] for case in dataset["cases"] if case["id"] == fixture_case_id),
+                expected_document_slug=source.expected_document_slug,
+                actual_answer=simulated_answer,
+                citation_slugs=[source.expected_document_slug] if source.citation_correct and source.expected_document_slug else [],
+                relevant_chunk_ids=source.expected_relevant_chunk_ids,
+                retrieved_chunk_ids=source.retrieved_chunk_ids,
+            )
+            fixture_note = "simulated evaluator fixture: answer set to 21 days; policy says 12"
+            failure_reason = f"{score.failure_reason}; {fixture_note}" if score.failure_reason else fixture_note
+            values.update(
+                actual_answer=simulated_answer,
+                actual_abstained=False,
+                answer_correct=score.answer_correct,
+                citation_correct=score.citation_correct,
+                retrieval_precision=score.precision,
+                retrieval_recall=score.recall,
+                retrieval_f1=score.f1,
+                passed=score.passed,
+                failure_reason=failure_reason,
+            )
+            output = {"case_id":source.case_id,"question":source.question,"expected":source.expected_answer,
+                      "actual":simulated_answer,"passed":score.passed,"failure_reason":failure_reason,
+                      "precision":score.precision,"recall":score.recall,"f1":score.f1,"duration_ms":0,
+                      "retrieved_chunk_ids":source.retrieved_chunk_ids}
+        else:
+            output = {"case_id":source.case_id,"question":source.question,"expected":source.expected_answer,
+                      "actual":source.actual_answer,"passed":source.passed,"failure_reason":source.failure_reason,
+                      "precision":source.retrieval_precision,"recall":source.retrieval_recall,
+                      "f1":source.retrieval_f1,"duration_ms":0,"retrieved_chunk_ids":source.retrieved_chunk_ids}
+        session.add(EvalRun(**values))
+        outputs.append(output)
+
+    await session.commit()
+    passed = sum(item["passed"] for item in outputs)
+    def average(key: str) -> float | None:
+        values_for_key = [item[key] for item in outputs if item[key] is not None]
+        return round(sum(values_for_key) / len(values_for_key), 3) if values_for_key else None
+    return {
+        "run_id": str(run_id),
+        "run_mode": "simulated-known-failure",
+        "simulation_note": "This 10-case demo reuses the latest successful run and changes only the bereavement answer to 21 days for scoring. No new model call is made, and live chat is unchanged.",
+        "score": passed,
+        "total": len(outputs),
+        "precision": average("precision"),
+        "recall": average("recall"),
+        "f1": average("f1"),
+        "cases": outputs,
+    }
 
 
 @router.get("/observability/runs")
@@ -243,19 +371,24 @@ async def replace_document_text(document_id: UUID, content: str, session: AsyncS
     if existing:
         raise HTTPException(status_code=409, detail="This exact document version is already indexed")
     models = GeminiModels(settings)
-    parts = split_document(content, {"document_slug": document.slug}, settings, models.document_embeddings)
+    indexed_content, findings = inspect_document_text(
+        content, settings.document_injection_regexes, enabled=settings.document_injection_scan_enabled
+    )
+    parts = split_document(indexed_content, {"document_slug": document.slug}, settings, models.document_embeddings)
     try:
         vectors = await _reuse_or_embed(parts, session, settings, models)
         await session.execute(select(DocumentVersion).where(DocumentVersion.document_id == document.id, DocumentVersion.status == "published").with_for_update())
         await session.execute(update(DocumentVersion).where(DocumentVersion.document_id == document.id, DocumentVersion.status == "published").values(status="archived"))
-        version = DocumentVersion(document_id=document.id, version_label=label, status="published", source_text=content, content_hash=digest)
+        version = DocumentVersion(document_id=document.id, version_label=label, status="published", source_text=content, content_hash=digest, security_findings=findings)
         session.add(version)
         await session.flush()
-        config = {**chunker_metadata(settings), "embedding_model": settings.embedding_model}
+        config = {**chunker_metadata(settings), "embedding_model": settings.embedding_model, "document_security": document_security_config(settings)}
         for index, (part, vector) in enumerate(zip(parts, vectors, strict=True)):
             session.add(DocumentChunk(document_id=document.id, document_version_id=version.id, ordinal=index, section=part.metadata.get("heading_2") or part.metadata.get("heading_1"), content=part.page_content, content_hash=hashlib.sha256(part.page_content.encode()).hexdigest(), embedding=vector, embedding_model=settings.embedding_model, chunker_name=settings.chunking_strategy, chunker_config=config))
         await session.commit()
-        return {"id": str(document.id), "slug": document.slug, "title": document.title, "version": label, "chunks": len(parts)}
+        if findings:
+            logger.warning("document_security_findings", extra={"document_id": str(document.id), "finding_codes": [item["code"] for item in findings]})
+        return {"id": str(document.id), "slug": document.slug, "title": document.title, "version": label, "chunks": len(parts), "security_findings": findings}
     except Exception:
         await session.rollback()
         raise
@@ -272,6 +405,7 @@ async def get_document(document_id: UUID, session: AsyncSession = Depends(get_se
         raise HTTPException(status_code=404, detail="No published document version")
     chunks = (await session.execute(select(DocumentChunk).where(DocumentChunk.document_version_id == version.id).order_by(DocumentChunk.ordinal))).scalars().all()
     return {"id": str(row.id), "title": row.title, "slug": row.slug, "version": version.version_label, "content": version.source_text,
+            "security_findings": version.security_findings or [],
             "chunks": [{"chunk_id": str(c.id), "ordinal": c.ordinal, "section": c.section, "content": c.content} for c in chunks]}
 
 
@@ -313,6 +447,7 @@ async def list_documents(session: AsyncSession = Depends(get_session)) -> list[d
     )).all()
     return [{"id": str(doc.id), "slug": doc.slug, "title": doc.title, "status": doc.status,
              "version": version.version_label if version else None, "chunks": count,
+             "security_findings": version.security_findings or [] if version else [],
              "created_at": doc.created_at.isoformat()} for doc, version, count in rows]
 
 
@@ -374,24 +509,29 @@ async def upload_document(
     if existing:
         raise HTTPException(status_code=409, detail="A document with this filename already exists")
     models = GeminiModels(settings)
-    docs = split_document(content, {"document_slug": slug}, settings, models.document_embeddings)
+    indexed_content, findings = inspect_document_text(
+        content, settings.document_injection_regexes, enabled=settings.document_injection_scan_enabled
+    )
+    docs = split_document(indexed_content, {"document_slug": slug}, settings, models.document_embeddings)
     try:
         vectors = await _reuse_or_embed(docs, session, settings, models)
         digest = hashlib.sha256(content.encode()).hexdigest()
         document = Document(tenant_key="assessment", slug=slug, title=next((line[2:].strip() for line in content.splitlines() if line.startswith("# ")), filename), document_type="policy", status="published")
         session.add(document)
         await session.flush()
-        version = DocumentVersion(document_id=document.id, version_label=digest[:16], status="published", source_text=content, content_hash=digest)
+        version = DocumentVersion(document_id=document.id, version_label=digest[:16], status="published", source_text=content, content_hash=digest, security_findings=findings)
         session.add(version)
         await session.flush()
-        config = {**chunker_metadata(settings), "embedding_model": settings.embedding_model}
+        config = {**chunker_metadata(settings), "embedding_model": settings.embedding_model, "document_security": document_security_config(settings)}
         for index, (part, vector) in enumerate(zip(docs, vectors, strict=True)):
             session.add(DocumentChunk(document_id=document.id, document_version_id=version.id, ordinal=index,
                 section=part.metadata.get("heading_2") or part.metadata.get("heading_1"), content=part.page_content,
                 content_hash=hashlib.sha256(part.page_content.encode()).hexdigest(), embedding=vector,
                 embedding_model=settings.embedding_model, chunker_name=settings.chunking_strategy, chunker_config=config))
         await session.commit()
-        return {"id": str(document.id), "slug": slug, "title": document.title, "chunks": len(docs), "version": version.version_label}
+        if findings:
+            logger.warning("document_security_findings", extra={"document_id": str(document.id), "finding_codes": [item["code"] for item in findings]})
+        return {"id": str(document.id), "slug": slug, "title": document.title, "chunks": len(docs), "version": version.version_label, "security_findings": findings}
     except Exception:
         await session.rollback()
         raise

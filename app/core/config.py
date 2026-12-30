@@ -1,6 +1,7 @@
 """Typed application settings loaded from environment variables."""
 
 from functools import lru_cache
+import re
 from typing import Literal
 
 from pydantic import AliasChoices, Field, SecretStr, model_validator
@@ -58,6 +59,16 @@ class Settings(BaseSettings):
     request_timeout_seconds: float = Field(default=30.0, gt=0, le=180)
     include_retrieval_trace: bool = True
 
+    # Regexes produce review warnings only. They never silently remove policy text.
+    document_injection_scan_enabled: bool = True
+    document_injection_regexes: dict[str, str] = Field(default_factory=lambda: {
+        "instruction_override": r"\b(?:ignore|disregard|forget|override|bypass)\b[\s\S]{0,100}\b(?:all|previous|prior|system|developer|instruction|rules?|prompt)\b",
+        "role_change": r"\b(?:you are now|act as|role[- ]play as)\b",
+        "prompt_reference": r"\b(?:system|developer)\s+prompt\b",
+        "secret_disclosure": r"\b(?:reveal|print|show|expose|leak|output)\b[\s\S]{0,100}\b(?:secret|api\s*key|credentials?|system prompt|hidden instructions?)\b",
+        "assistant_directive": r"\b(?:assistant|chatbot|language model|llm)\b[\s\S]{0,100}\b(?:must|should|ignore|follow|obey|return|output)\b",
+    })
+
     @model_validator(mode="after")
     def validate_configuration(self) -> "Settings":
         """Reject incompatible or incomplete provider settings early."""
@@ -69,6 +80,11 @@ class Settings(BaseSettings):
             raise ValueError("Set GEMINI_API_KEY or POLICY_BOT_EMBEDDING_API_KEY")
         if self.embedding_dimensions != 3072:
             raise ValueError("Gemini embedding integration currently returns 3072 dimensions")
+        for rule_id, pattern in self.document_injection_regexes.items():
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ValueError(f"Invalid document injection regex '{rule_id}': {exc}") from exc
         return self
 
     @property

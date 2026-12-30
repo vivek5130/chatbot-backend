@@ -2,6 +2,7 @@
 
 from pydantic import BaseModel, ConfigDict, Field
 from uuid import UUID
+from typing import Literal
 
 
 class ChatRequest(BaseModel):
@@ -30,6 +31,7 @@ class ModelAnswer(BaseModel):
     answer: str = Field(min_length=1, max_length=2000)
     abstained: bool = False
     cited_chunk_ids: list[str] = Field(default_factory=list)
+    response_kind: Literal["policy_answer", "assistant_intro", "out_of_scope", "policy_unavailable"] = "policy_answer"
 
 
 class RetrievalTraceItem(BaseModel):
@@ -60,3 +62,5 @@ class ChatResponse(BaseModel):
     duration_ms: int | None = None
     llm_duration_ms: int | None = None
     stage_timings_ms: dict[str, int] = Field(default_factory=dict)
+    response_kind: Literal["policy_answer", "assistant_intro", "out_of_scope", "policy_unavailable"] = "policy_answer"
+    escalation_available: bool = False

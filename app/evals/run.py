@@ -40,6 +40,8 @@ async def run(seed_known_failure: bool) -> None:
     settings = get_settings().model_copy(update={"include_retrieval_trace": True})
     models = GeminiModels(settings)
     dataset = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
+    if len(dataset["cases"]) != 10:
+        raise RuntimeError(f"The assignment regression set must contain exactly 10 cases, found {len(dataset['cases'])}")
     run_id = uuid.uuid4()
     run_mode = "live+seeded-failure-fixture" if seed_known_failure else "live"
     cases: list[dict[str, object]] = []
@@ -47,6 +49,7 @@ async def run(seed_known_failure: bool) -> None:
     async with session_factory() as session:
         for case in dataset["cases"]:
             started = time.perf_counter()
+            run_error = None
             try:
                 response = await process_chat(
                     ChatRequest(message=case["question"]),
@@ -62,13 +65,14 @@ async def run(seed_known_failure: bool) -> None:
                 retrieval_trace = response.retrieval_trace or []
                 retrieved_chunk_ids = [item.chunk_id for item in retrieval_trace]
             except HTTPException as exc:
-                actual_answer = str(exc.detail)
+                actual_answer = f"Evaluation request failed (HTTP {exc.status_code})."
                 actual_abstained = True
                 citation_slugs = []
                 actual_citation_chunk_ids = []
                 request_id = None
                 retrieval_trace = []
                 retrieved_chunk_ids = []
+                run_error = f"model request failed with HTTP {exc.status_code}"
 
             fixture_applied = seed_known_failure and case["id"] == "bereavement-12-days"
             if fixture_applied:
@@ -116,9 +120,12 @@ async def run(seed_known_failure: bool) -> None:
             )
             duration_ms = round((time.perf_counter() - started) * 1000)
             failure_reason = score.failure_reason
+            if run_error:
+                failure_reason = f"{failure_reason}; {run_error}" if failure_reason else run_error
             if fixture_applied:
                 fixture_reason = "seeded evaluator fixture: chatbot output set to 21 days; policy says 12"
                 failure_reason = f"{failure_reason}; {fixture_reason}" if failure_reason else fixture_reason
+            case_passed = score.passed and not run_error
 
             cases.append(
                 {
@@ -126,7 +133,7 @@ async def run(seed_known_failure: bool) -> None:
                     "question": case["question"],
                     "expected": case["expected_answer"],
                     "actual": actual_answer,
-                    "passed": score.passed,
+                    "passed": case_passed,
                     "failure_reason": failure_reason,
                     "retrieved_chunk_ids": retrieved_chunk_ids,
                     "actual_citation_chunk_ids": actual_citation_chunk_ids,
@@ -158,11 +165,11 @@ async def run(seed_known_failure: bool) -> None:
                     citation_correct=score.citation_correct,
                     answer_correct=score.answer_correct,
                     duration_ms=duration_ms,
-                    passed=score.passed,
+                    passed=case_passed,
                     failure_reason=failure_reason,
                     model=settings.llm_model,
                     embedding_model=settings.embedding_model,
-                    prompt_version="policy-grounding-v1",
+                    prompt_version="policy-grounding-v2",
                     chunker_name=settings.chunking_strategy,
                     retrieval_mode=settings.retrieval_mode,
                 )
